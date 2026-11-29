@@ -4,7 +4,7 @@ mg.set("bufferCommands", false);
 
 const connectDB = async () => {
     if (!process.env.MONGO_URI) {
-        console.warn("[AI Studio] MONGO_URI not set — running without MongoDB connection (some features may not work)");
+        console.log("[LostKart] MONGO_URI not set — using built-in in-memory store.");
         return;
     }
     try {
@@ -13,7 +13,7 @@ const connectDB = async () => {
         });
         console.log("Mongodb Connected");
     } catch (error) {
-        console.warn("[AI Studio] MongoDB not connected — some features may not work:", error.message);
+        console.log("[LostKart] MongoDB unavailable (" + error.message + ") — using built-in in-memory store.");
     }
 };
 module.exports = connectDB;

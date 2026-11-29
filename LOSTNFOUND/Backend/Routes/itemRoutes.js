@@ -6,6 +6,7 @@ const { CloudinaryStorage } = require('multer-storage-cloudinary');
 const cloudinary = require('../DB/cloudinary');
 const verifyToken = require('../middleware/token');
 const itemController = require('../controllers/itemcontroller');
+const { memoryStore, isDbConnected } = require('../DB/memoryStore');
 
 // ==========================================
 // 1. STORAGE FOR REPORTED ITEMS (Lost & Found)
@@ -63,7 +64,7 @@ if (hasCloudinaryConfig) {
         }
     });
 } else {
-    console.warn('[AI Studio] Cloudinary credentials not set — using in-memory upload storage');
+    console.log('[LostKart] Cloudinary credentials not set — using in-memory upload storage.');
     dynamicStorage = multer.memoryStorage();
     claimProofStorage = multer.memoryStorage();
 }
@@ -85,6 +86,12 @@ const uploadClaimProof = multer({
 // GET Logged-in User's Reports for Dashboard (/api/items/my-reports)
 router.get('/my-reports', verifyToken, async (req, res) => {
     try {
+        const userId = String(req.user.id || req.user._id || req.user.userId);
+
+        if (!isDbConnected()) {
+            return res.status(200).json(memoryStore.getUserItems(userId));
+        }
+
         // Use controller function if one already exists
         if (typeof itemController.getUserItems === 'function') {
             return itemController.getUserItems(req, res);
@@ -98,8 +105,6 @@ router.get('/my-reports', verifyToken, async (req, res) => {
         if (!ItemModel) {
             return res.status(500).json({ message: "Item model not found." });
         }
-
-        const userId = String(req.user.id || req.user._id || req.user.userId);
 
         // Fetch all items and match against common user reference field names
         const allItems = await ItemModel.find().sort({ createdAt: -1 }).lean();

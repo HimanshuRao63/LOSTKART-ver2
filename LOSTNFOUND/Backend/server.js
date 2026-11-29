@@ -1,5 +1,6 @@
 const express = require("express");
 const path = require("path");
+const zlib = require("zlib");
 const dotenv = require("dotenv");
 const cors = require("cors");
 const jwt = require("jsonwebtoken");
@@ -11,6 +12,7 @@ dotenv.config({ path: __dirname + "/.env" });
 
 // Import your DB, Middleware, Models, and Routes
 const connectDB = require("./DB/db");
+const { memoryStore, isDbConnected } = require("./DB/memoryStore");
 const verifyToken = require("./middleware/token");
 const User = require("./models/user");
 const authRoutes = require("./Routes/authRoutes");
@@ -18,6 +20,90 @@ const itemRoutes = require("./Routes/itemRoutes");
 const adminRoutes = require("./Routes/adminRoutes");
 
 const app = express();
+app.disable("x-powered-by");
+
+// ==========================================
+// 0. LIGHTWEIGHT GZIP/DEFLATE COMPRESSION
+// ==========================================
+const COMPRESSIBLE_TYPES = /^(text\/|application\/(javascript|json|xml|xhtml\+xml)|image\/svg\+xml)/i;
+
+app.use((req, res, next) => {
+    if (req.method === "HEAD") return next();
+    const acceptEncoding = String(req.headers["accept-encoding"] || "");
+    const useGzip = /\bgzip\b/i.test(acceptEncoding);
+    const useDeflate = !useGzip && /\bdeflate\b/i.test(acceptEncoding);
+    if (!useGzip && !useDeflate) return next();
+
+    const originalWrite = res.write.bind(res);
+    const originalEnd = res.end.bind(res);
+    let chunks = [];
+    let totalBytes = 0;
+    let passthrough = false;
+
+    function shouldPassthrough() {
+        if (passthrough) return true;
+        const contentType = String(res.getHeader("Content-Type") || "");
+        const alreadyEncoded = res.getHeader("Content-Encoding");
+        if (
+            res.statusCode === 204 ||
+            res.statusCode === 206 ||
+            res.statusCode === 304 ||
+            alreadyEncoded ||
+            (contentType && !COMPRESSIBLE_TYPES.test(contentType))
+        ) {
+            passthrough = true;
+            return true;
+        }
+        return false;
+    }
+
+    res.write = function (chunk, encoding, cb) {
+        if (shouldPassthrough()) {
+            return originalWrite(chunk, encoding, cb);
+        }
+        if (chunk) {
+            const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk, encoding || "utf8");
+            chunks.push(buf);
+            totalBytes += buf.length;
+        }
+        if (typeof encoding === "function") encoding();
+        else if (typeof cb === "function") cb();
+        return true;
+    };
+
+    res.end = function (chunk, encoding, cb) {
+        if (shouldPassthrough()) {
+            return originalEnd(chunk, encoding, cb);
+        }
+        if (chunk && typeof chunk !== "function") {
+            const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk, typeof encoding === "string" ? encoding : "utf8");
+            chunks.push(buf);
+            totalBytes += buf.length;
+        }
+
+        const contentType = String(res.getHeader("Content-Type") || "");
+        const body = chunks.length > 0 ? Buffer.concat(chunks) : Buffer.alloc(0);
+        chunks = [];
+
+        if (totalBytes < 1024 || !COMPRESSIBLE_TYPES.test(contentType)) {
+            return body.length > 0 ? originalEnd(body) : originalEnd();
+        }
+
+        const compressor = useGzip ? zlib.gzip : zlib.deflate;
+        compressor(body, (err, compressed) => {
+            if (err || !compressed || compressed.length >= body.length) {
+                return originalEnd(body);
+            }
+            res.setHeader("Content-Encoding", useGzip ? "gzip" : "deflate");
+            res.setHeader("Vary", "Accept-Encoding");
+            res.setHeader("Content-Length", compressed.length);
+            return originalEnd(compressed);
+        });
+        return res;
+    };
+
+    next();
+});
 
 // ==========================================
 // 1. MIDDLEWARE (CRITICAL FOR FILE UPLOADS)
@@ -55,8 +141,8 @@ app.use(cors({
 }));// Allows frontend to talk to backend
 // Handle preflight requests for all routes
 app.options('/*splat', cors());
-app.use(express.json()); // Allows server to read JSON
-app.use(express.urlencoded({ extended: true })); // Allows server to read FormData (images)
+app.use(express.json({ limit: '5mb' })); // Allows server to read JSON
+app.use(express.urlencoded({ extended: true, limit: '5mb' })); // Allows server to read FormData (images)
 
 // ==========================================
 // 2. CONNECT TO MONGODB
@@ -105,6 +191,11 @@ app.get("/api/auth/verify", verifyToken, (req, res) => {
 // GET current logged-in user's profile
 app.get("/api/user/profile", verifyToken, async (req, res) => {
     try {
+        if (!isDbConnected()) {
+            const user = memoryStore.getSafeUserById(req.user.id);
+            if (!user) return res.status(404).json({ message: "User not found." });
+            return res.status(200).json(user);
+        }
         const user = await User.findById(req.user.id).select("-password").lean();
         if (!user) return res.status(404).json({ message: "User not found." });
         res.status(200).json(user);
@@ -117,8 +208,19 @@ app.get("/api/user/profile", verifyToken, async (req, res) => {
 // PUT update current logged-in user's profile (requires login)
 app.put("/api/user/profile", verifyToken, async (req, res) => {
     try {
-        const userId = req.user.id;   // ✅ ONLY from verified JWT
-        const { email, mobile, name, rollno } = req.body;
+        const userId = req.user.id;
+        const { email, mobile, name, rollno, course } = req.body;
+
+        if (!isDbConnected()) {
+            const updatedUser = memoryStore.updateUser(userId, { email, mobile, name, rollno, course });
+            if (!updatedUser) {
+                return res.status(404).json({ message: "User account not found." });
+            }
+            return res.status(200).json({
+                message: "Profile updated successfully.",
+                user: updatedUser
+            });
+        }
 
         if (!userId || !mongoose.Types.ObjectId.isValid(userId)) {
             return res.status(401).json({ message: "Invalid session. Please log in." });
@@ -136,7 +238,6 @@ app.put("/api/user/profile", verifyToken, async (req, res) => {
         if (name) updateFields.name = name.trim();
         if (rollno) updateFields.rollno = rollno.trim();
         if (rollno) updateFields.rollNo = rollno.trim();
-        // if (course)   updateFields.course   = course.trim();
 
         await User.collection.updateOne(
             { _id: existingUser._id },
@@ -163,6 +264,12 @@ app.put("/api/user/profile", verifyToken, async (req, res) => {
 // ==========================================
 app.get("/api/user/reports", verifyToken, async (req, res) => {
     try {
+        const userId = String(req.user.id || req.user._id || req.user.userId);
+
+        if (!isDbConnected()) {
+            return res.status(200).json(memoryStore.getUserItems(userId));
+        }
+
         const ItemModel =
             mongoose.models.Item ||
             mongoose.models.item ||
@@ -172,7 +279,6 @@ app.get("/api/user/reports", verifyToken, async (req, res) => {
             return res.status(500).json({ message: "Item model not found." });
         }
 
-        const userId = String(req.user.id || req.user._id || req.user.userId);
         const allItems = await ItemModel.find().sort({ createdAt: -1 }).lean();
 
         const userReports = allItems.filter(item => {
@@ -202,7 +308,21 @@ app.get("/", function (req, res) {
     res.redirect("/homepage/index.html");
 });
 
-app.use(express.static(frontendDir));
+app.use(
+    express.static(frontendDir, {
+        etag: true,
+        lastModified: true,
+        setHeaders: (res, filePath) => {
+            if (/\.(?:jpg|jpeg|png|gif|webp|svg|ico|woff2?)$/i.test(filePath)) {
+                res.setHeader("Cache-Control", "public, max-age=604800, stale-while-revalidate=86400");
+            } else if (/\.(?:css|js)$/i.test(filePath)) {
+                res.setHeader("Cache-Control", "public, no-cache");
+            } else if (/\.html$/i.test(filePath)) {
+                res.setHeader("Cache-Control", "no-cache");
+            }
+        }
+    })
+);
 
 // ==========================================
 // 7. ERROR HANDLING MIDDLEWARE
